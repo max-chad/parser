@@ -2,16 +2,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
+from collections.abc import Iterable, Iterator, Mapping
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable, Iterator, List, Mapping, Optional, Tuple
+from tempfile import NamedTemporaryFile
 from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup, Tag
-
 
 DEFAULT_BASE_URL = "https://ads.vk.com"
 DEFAULT_CASES_URL = f"{DEFAULT_BASE_URL}/cases"
@@ -27,7 +28,7 @@ DEFAULT_HEADERS: Mapping[str, str] = {
 }
 
 
-def derive_base_url(url: Optional[str]) -> Optional[str]:
+def derive_base_url(url: str | None) -> str | None:
     """Возвращает базовый URL (схема + хост) из произвольной ссылки."""
     if not url:
         return None
@@ -41,7 +42,7 @@ def fetch_html_from_url(
     url: str,
     *,
     timeout: float = DEFAULT_REQUEST_TIMEOUT,
-    headers: Optional[Mapping[str, str]] = None,
+    headers: Mapping[str, str] | None = None,
 ) -> str:
     """Скачивает HTML-страницу по URL с нужными заголовками и таймаутом."""
     request_headers: dict[str, str] = dict(DEFAULT_HEADERS)
@@ -55,9 +56,9 @@ def fetch_html_from_url(
 
 def load_html_source(
     input_path: Path,
-    url: Optional[str],
+    url: str | None,
     timeout: float,
-) -> Tuple[str, Optional[str]]:
+) -> tuple[str, str | None]:
     """Загружает HTML из файла или сети и возвращает исходный текст и URL."""
     if url:
         return fetch_html_from_url(url, timeout=timeout), url
@@ -74,6 +75,7 @@ def load_html_source(
             html = fetch_html_from_url(DEFAULT_CASES_URL, timeout=timeout)
             return html, DEFAULT_CASES_URL
         raise
+
 
 # Сопоставление номера месяца со всеми встречающимися формами написания.
 MONTH_ALIASES = {
@@ -138,7 +140,7 @@ def _iter_strings(value: object | None) -> Iterator[str]:
                 yield item
 
 
-def _first_string(value: object | None) -> Optional[str]:
+def _first_string(value: object | None) -> str | None:
     """Возвращает первую строку из атрибута тега (если она есть)."""
     for item in _iter_strings(value):
         return item
@@ -155,7 +157,7 @@ def _clean_text(value: str) -> str:
     )
 
 
-def _normalize_title_text(value: Optional[str]) -> Optional[str]:
+def _normalize_title_text(value: str | None) -> str | None:
     """Подчищает текст заголовка и отсеивает слишком общие формулировки."""
     if not value:
         return None
@@ -167,7 +169,7 @@ def _normalize_title_text(value: Optional[str]) -> Optional[str]:
     return text
 
 
-def normalize_date(raw: Optional[str]) -> Optional[str]:
+def normalize_date(raw: str | None) -> str | None:
     """Преобразует известные форматы дат в строку вида YYYY-MM-DD."""
 
     if not raw:
@@ -195,17 +197,17 @@ def normalize_date(raw: Optional[str]) -> Optional[str]:
     if match:
         day = int(match.group("day"))
         month_name = _normalize_month_token(match.group("month"))
-        month = MONTHS_RU.get(month_name)
+        month_number = MONTHS_RU.get(month_name)
         year = int(match.group("year"))
-        if month:
+        if month_number:
             try:
-                return datetime(year, month, day).strftime("%Y-%m-%d")
+                return datetime(year, month_number, day).strftime("%Y-%m-%d")
             except ValueError:
                 return None
     return None
 
 
-def find_case_nodes(soup: BeautifulSoup) -> List[Tag]:
+def find_case_nodes(soup: BeautifulSoup) -> list[Tag]:
     """Находит подходящие контейнеры карточек кейсов по нескольким селекторам."""
     selectors = [
         '[data-testid="case-card"]',
@@ -219,7 +221,7 @@ def find_case_nodes(soup: BeautifulSoup) -> List[Tag]:
     return []
 
 
-def extract_title(container: Tag, link: Tag) -> Optional[str]:
+def extract_title(container: Tag, link: Tag) -> str | None:
     """Пытается достать заголовок кейса из разных мест карточки."""
     selectors = [
         '[data-testid="case-card-title"]',
@@ -234,9 +236,9 @@ def extract_title(container: Tag, link: Tag) -> Optional[str]:
         "h2",
     ]
     for selector in selectors:
-        candidate = container.select_one(selector)
-        if candidate:
-            title = _normalize_title_text(candidate.get_text(" ", strip=True))
+        heading = container.select_one(selector)
+        if heading:
+            title = _normalize_title_text(heading.get_text(" ", strip=True))
             if title:
                 return title
 
@@ -246,6 +248,8 @@ def extract_title(container: Tag, link: Tag) -> Optional[str]:
             return title
 
     for candidate in container.find_all(True):
+        if not isinstance(candidate, Tag):
+            continue
         if candidate.name == "button" or candidate.find_parent("button"):
             continue
         role = (_first_string(candidate.get("role")) or "").lower()
@@ -269,6 +273,8 @@ def extract_title(container: Tag, link: Tag) -> Optional[str]:
 def iter_date_texts(container: Tag) -> Iterable[str]:
     """Генерирует все текстовые кандидаты на дату публикации из карточки."""
     for time_tag in container.find_all("time"):
+        if not isinstance(time_tag, Tag):
+            continue
         for datetime_attr in _iter_strings(time_tag.get("datetime")):
             stripped = _clean_text(datetime_attr)
             if stripped:
@@ -277,6 +283,8 @@ def iter_date_texts(container: Tag) -> Iterable[str]:
         if text:
             yield text
     for tag in container.find_all(True):
+        if not isinstance(tag, Tag):
+            continue
         attrs = " ".join(_iter_strings(tag.get("class"))).lower()
         data_test_id = (_first_string(tag.get("data-testid")) or "").lower()
         if "date" in attrs or "date" in data_test_id:
@@ -285,7 +293,7 @@ def iter_date_texts(container: Tag) -> Iterable[str]:
                 yield text
 
 
-def extract_date(container: Tag) -> Optional[str]:
+def extract_date(container: Tag) -> str | None:
     """Возвращает нормализованную дату публикации, если она найдена."""
     for value in iter_date_texts(container):
         normalized = normalize_date(value)
@@ -294,18 +302,19 @@ def extract_date(container: Tag) -> Optional[str]:
     return None
 
 
-def extract_cases(html: str, base_url: str = DEFAULT_BASE_URL) -> List[dict]:
+def extract_cases(html: str, base_url: str = DEFAULT_BASE_URL) -> list[dict]:
     """Разбирает HTML-страницу и возвращает список словарей с данными кейсов."""
     soup = BeautifulSoup(html, "html.parser")
     results = []
     seen_links = set()  # Не допускаем дубликаты ссылок
 
     for node in find_case_nodes(soup):
-        if node.name == "a" and _first_string(node.get("href")):
-            link_tag: Optional[Tag] = node
-        else:
-            link_tag = node.find("a", href=True)
-        if not link_tag:
+        link_tag = (
+            node
+            if node.name == "a" and _first_string(node.get("href"))
+            else node.find("a", href=True)
+        )
+        if not isinstance(link_tag, Tag):
             continue
 
         href = _first_string(link_tag.get("href"))
@@ -333,14 +342,28 @@ def extract_cases(html: str, base_url: str = DEFAULT_BASE_URL) -> List[dict]:
     return results
 
 
-def persist_json_payload(payload: str, output_path: Path, *, echo: bool) -> None:
-    """Записывает JSON на диск и при необходимости дублирует его в stdout."""
-
-    output_dir = output_path.parent
-    if output_dir and not output_dir.exists():
-        output_dir.mkdir(parents=True, exist_ok=True)
-
-    output_path.write_text(payload, encoding="utf-8")
+def persist_json_payload(
+    payload: str, output_path: Path, *, echo: bool, overwrite: bool = False
+) -> None:
+    """Публикует готовый JSON и только после успеха дублирует его в stdout."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    staged = None
+    try:
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=output_path.parent, delete=False
+        ) as stream:
+            staged = Path(stream.name)
+            stream.write(payload)
+        if overwrite:
+            staged.replace(output_path)
+        elif os.name == "nt":
+            staged.rename(output_path)
+        else:
+            # POSIX rename replaces an existing target. A hard link never does.
+            output_path.hardlink_to(staged)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
     if echo:
         print(payload)
 
@@ -348,7 +371,8 @@ def persist_json_payload(payload: str, output_path: Path, *, echo: bool) -> None
 def parse_args() -> argparse.Namespace:
     """Создаёт CLI-интерфейс и разбирает аргументы командной строки."""
     parser = argparse.ArgumentParser(
-        description="Parse VK Ads cases from a local HTML file or directly from the internet."
+        allow_abbrev=False,
+        description="Parse VK Ads cases from a local HTML file or directly from the internet.",
     )
     source_group = parser.add_mutually_exclusive_group()
     source_group.add_argument(
@@ -371,6 +395,11 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace an existing JSON export. The input file is always protected.",
+    )
+    parser.add_argument(
         "--base-url",
         default=None,
         help="Base URL used to resolve relative links. Defaults to the source host or https://ads.vk.com.",
@@ -381,7 +410,18 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_REQUEST_TIMEOUT,
         help=f"HTTP timeout in seconds when --url is used (default: {DEFAULT_REQUEST_TIMEOUT}).",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    target = args.output or DEFAULT_OUTPUT_PATH
+    if target.is_symlink() or (target.exists() and not target.is_file()):
+        parser.error("Choose a regular output file.")
+    if not args.url and (
+        target.resolve() == args.input.resolve()
+        or (target.exists() and args.input.exists() and target.samefile(args.input))
+    ):
+        parser.error("Input and output must be different files.")
+    if target.exists() and not args.overwrite:
+        parser.error("Output exists. Choose another --output or pass --overwrite.")
+    return args
 
 
 def main() -> None:
@@ -393,7 +433,9 @@ def main() -> None:
     payload = json.dumps(cases, ensure_ascii=False, indent=2)
 
     output_path = args.output or DEFAULT_OUTPUT_PATH
-    persist_json_payload(payload, output_path, echo=args.output is None)
+    persist_json_payload(
+        payload, output_path, echo=args.output is None, overwrite=args.overwrite
+    )
 
 
 if __name__ == "__main__":
