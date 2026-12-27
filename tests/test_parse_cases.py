@@ -14,6 +14,7 @@ from parse_cases import (
     extract_cases,
     fetch_html_from_url,
     load_html_source,
+    main,
     normalize_date,
     persist_json_payload,
 )
@@ -103,7 +104,9 @@ def test_load_html_source_prefers_url(monkeypatch):
         return "<html></html>"
 
     monkeypatch.setattr("parse_cases.fetch_html_from_url", fake_fetch)
-    html, source_url = load_html_source(Path("data/cases.html"), "https://example.com", 4.0)
+    html, source_url = load_html_source(
+        Path("data/cases.html"), "https://example.com", 4.0
+    )
     assert html == "<html></html>"
     assert source_url == "https://example.com"
     assert captured["url"] == "https://example.com"
@@ -162,3 +165,91 @@ def test_persist_json_payload_creates_parent_dirs(tmp_path, capsys):
     assert nested_path.read_text(encoding="utf-8") == payload
     captured = capsys.readouterr()
     assert captured.out == ""
+
+
+def test_existing_export_is_preserved_without_explicit_overwrite(tmp_path, capsys):
+    target = tmp_path / "out.json"
+    target.write_bytes(b"old")
+    with pytest.raises(FileExistsError):
+        persist_json_payload("new", target, echo=True)
+    assert target.read_bytes() == b"old"
+    assert list(tmp_path.iterdir()) == [target]
+    assert capsys.readouterr().out == ""
+
+
+def test_failed_publication_preserves_previous_export(tmp_path, monkeypatch, capsys):
+    target = tmp_path / "out.json"
+    target.write_bytes(b"old")
+
+    def fail_replace(self, destination):
+        assert self.parent == target.parent
+        assert self.read_bytes() == b"new"
+        assert destination == target
+        raise PermissionError
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    with pytest.raises(PermissionError):
+        persist_json_payload("new", target, echo=True, overwrite=True)
+    assert target.read_bytes() == b"old"
+    assert list(tmp_path.iterdir()) == [target]
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_cli_refuses_to_replace_input_even_with_overwrite(
+    tmp_path, monkeypatch, linked
+):
+    source = tmp_path / "saved.html"
+    source.write_bytes(b"<html></html>")
+    target = source
+    if linked:
+        target = tmp_path / "alias.json"
+        target.hardlink_to(source)
+    args = [
+        "parse_cases",
+        "--input",
+        str(source),
+        "--output",
+        str(target),
+        "--overwrite",
+    ]
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    assert source.samefile(target)
+    assert source.read_bytes() == b"<html></html>"
+
+
+def test_cli_checks_default_output_before_loading_source(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    DEFAULT_OUTPUT_PATH.write_bytes(b"old")
+    monkeypatch.setattr(sys, "argv", ["parse_cases"])
+    monkeypatch.setattr(
+        "parse_cases.load_html_source", lambda *_: pytest.fail("unexpected fetch")
+    )
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    assert "--overwrite" in capsys.readouterr().err
+    assert DEFAULT_OUTPUT_PATH.read_bytes() == b"old"
+
+
+def test_cli_overwrite_replaces_only_the_named_export(tmp_path, monkeypatch, capsys):
+    source = tmp_path / "saved.html"
+    source.write_bytes(b"<html></html>")
+    target = tmp_path / "out.json"
+    target.write_bytes(b"old")
+    args = [
+        "parse_cases",
+        "--input",
+        str(source),
+        "--output",
+        str(target),
+        "--overwrite",
+    ]
+    monkeypatch.setattr(sys, "argv", args)
+    main()
+    assert target.read_bytes() == b"[]"
+    assert source.read_bytes() == b"<html></html>"
+    assert capsys.readouterr().out == ""

@@ -3,7 +3,7 @@
 Small, typed CLI utility that extracts case studies from https://ads.vk.com/cases, normalizes their publish dates, and emits clean JSON that can be ingested by dashboards, CMSs, or internal tooling. Under the hood it relies on `requests` for fetching pages and BeautifulSoup for resilient HTML traversal.
 
 ## Features
-- Always writes the parsed payload to `cases.json` (or a custom `--output` path) and mirrors it to stdout for piping.
+- Publishes the complete JSON file in one step and preserves existing exports by default.
 - Parses saved HTML files or downloads the page on demand with retry-friendly headers and timeouts.
 - Dedupe logic keyed by absolute case URLs to avoid duplicates across columns/sections.
 - Smart Russian date normalizer that accepts ISO, dotted, slashed, and textual formats.
@@ -24,9 +24,11 @@ pip install -r requirements.txt   # or: pip install .[dev]
 ## Usage
 ### Parse a saved HTML dump
 ```bash
-python parse_cases.py --input data/cases.html --output cases.json
+python parse_cases.py --input data/cases.html --output exports/results.json
 ```
-If `--output` is omitted the JSON payload is still printed *and* written to `cases.json` in the current directory.
+Without `--output`, the parser creates `cases.json` in the current directory and prints the JSON after saving it. An explicit output path suppresses stdout.
+
+Use a new path for each run or pass `--overwrite` to replace an existing export. The CLI rejects output symlinks and paths that point to the source HTML even with `--overwrite`. On POSIX, creating an export without overwrite permission requires a filesystem that supports hard links.
 
 ### Fetch straight from VK Ads
 ```bash
